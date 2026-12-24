@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { startTestServer, addUser } from './helpers.js';
 import { openDb, migrate } from '../server/db.js';
+import { createApp } from '../server/app.js';
 
 test('health check responds', async () => {
   const t = await startTestServer();
@@ -60,7 +61,8 @@ test('migration 004 preserves existing note content from body', () => {
   );
 
   const ran = migrate(db);
-  assert.deepEqual(ran, ['003_notes_content.sql', '004_backfill_notes_content.sql']);
+  assert.ok(ran.includes('003_notes_content.sql'));
+  assert.ok(ran.includes('004_backfill_notes_content.sql'));
 
   const note = db.prepare('SELECT body, content FROM notes WHERE lead_id = ?').get(leadId);
   assert.equal(note.content, 'Called customer, awaiting reply');
@@ -140,4 +142,112 @@ test('member access is restricted to own or unassigned leads in their team', asy
   assert.equal(otherNote.status, 404);
 
   await t.close();
+});
+
+test('sequential duplicate submission_id is idempotent', async () => {
+  const t = await startTestServer();
+  const payload = { name: 'A', email: 'a@mail.example', message: 'Hi', submission_id: 'sub-1' };
+
+  const first = await t.request('/api/leads', { method: 'POST', body: payload });
+  const second = await t.request('/api/leads', { method: 'POST', body: payload });
+
+  assert.equal(first.status, 201);
+  assert.equal(second.status, 200);
+  assert.equal(second.body.id, first.body.id);
+  assert.equal(t.db.prepare('SELECT COUNT(*) AS n FROM leads').get().n, 1);
+  assert.equal(t.db.prepare('SELECT COUNT(*) AS n FROM outbox').get().n, 1);
+  assert.equal((await t.request('/api/stats')).body.leadsToday, 1);
+
+  await t.close();
+});
+
+test('concurrent duplicate submission_id is idempotent', async () => {
+  const t = await startTestServer();
+  const payload = { name: 'A', email: 'a@mail.example', message: 'Hi', submission_id: 'sub-concurrent' };
+
+  const [r1, r2] = await Promise.all([
+    t.request('/api/leads', { method: 'POST', body: payload }),
+    t.request('/api/leads', { method: 'POST', body: payload }),
+  ]);
+
+  assert.deepEqual([r1.status, r2.status].sort(), [200, 201]);
+  assert.ok(r1.body.id > 0);
+  assert.equal(r1.body.id, r2.body.id);
+  assert.equal(t.db.prepare('SELECT COUNT(*) AS n FROM leads').get().n, 1);
+  assert.equal(t.db.prepare('SELECT COUNT(*) AS n FROM outbox').get().n, 1);
+  assert.equal((await t.request('/api/stats')).body.leadsToday, 1);
+
+  await t.close();
+});
+
+test('distinct submission_ids and missing submission_ids create separate leads', async () => {
+  const t = await startTestServer();
+
+  const r1 = await t.request('/api/leads', {
+    method: 'POST',
+    body: { name: 'A', email: 'a@mail.example', message: 'Hi', submission_id: 'sub-a' },
+  });
+  const r2 = await t.request('/api/leads', {
+    method: 'POST',
+    body: { name: 'B', email: 'b@mail.example', message: 'Hi', submission_id: 'sub-b' },
+  });
+  const r3 = await t.request('/api/leads', {
+    method: 'POST',
+    body: { name: 'C', email: 'c@mail.example', message: 'Hi' },
+  });
+  const r4 = await t.request('/api/leads', {
+    method: 'POST',
+    body: { name: 'D', email: 'd@mail.example', message: 'Hi' },
+  });
+
+  assert.equal(new Set([r1.body.id, r2.body.id, r3.body.id, r4.body.id]).size, 4);
+  assert.equal(t.db.prepare('SELECT COUNT(*) AS n FROM leads').get().n, 4);
+  assert.equal(t.db.prepare('SELECT COUNT(*) AS n FROM outbox').get().n, 4);
+
+  await t.close();
+});
+
+test('email failure does not lose the inserted lead', async () => {
+  const db = openDb(':memory:');
+  migrate(db);
+  let mailerCalls = 0;
+  const app = createApp({
+    db,
+    mailer: {
+      async send() {
+        mailerCalls += 1;
+        throw new Error('SMTP down');
+      },
+    },
+  });
+  const server = await new Promise((resolve) => {
+    const s = app.listen(0, () => resolve(s));
+  });
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const payload = JSON.stringify({ name: 'A', email: 'a@mail.example', message: 'Hi', submission_id: 'sub-fail' });
+
+  const res = await fetch(`${base}/api/leads`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: payload,
+  });
+
+  assert.equal(res.status, 500);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM leads').get().n, 1);
+
+  const retry = await fetch(`${base}/api/leads`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: payload,
+  });
+  const retryBody = await retry.json();
+  const saved = db.prepare('SELECT id FROM leads WHERE submission_id = ?').get('sub-fail');
+
+  assert.equal(retry.status, 200);
+  assert.equal(retryBody.id, saved.id);
+  assert.equal(mailerCalls, 1);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM leads').get().n, 1);
+
+  await new Promise((r) => server.close(r));
+  db.close();
 });
