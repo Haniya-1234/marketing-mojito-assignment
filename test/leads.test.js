@@ -1,6 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { startTestServer, addUser } from './helpers.js';
 import { openDb, migrate } from '../server/db.js';
 import { createApp } from '../server/app.js';
@@ -332,4 +334,79 @@ test('GET /api/leads returns owner_name and notes_count in a constant number of 
   assert.equal(byId.get(l3).notes_count, 3);
 
   await t.close();
+});
+
+test('GET /api/stats counts today IST leads across instances and excludes previous IST day', async () => {
+  const db = openDb(':memory:');
+  migrate(db);
+  const now = () => new Date('2026-12-24T10:00:00+05:30');
+
+  const insert = db.prepare('INSERT INTO leads (name, email, message, created_at) VALUES (?, ?, ?, ?)');
+  // Previous IST day (2026-12-23)
+  insert.run('Yesterday', 'y@mail.example', 'Hi', new Date('2026-12-23T23:59:59.999+05:30').toISOString());
+  // Today IST (2026-12-24)
+  insert.run('Today Start', 't1@mail.example', 'Hi', new Date('2026-12-24T00:00:00.000+05:30').toISOString());
+  insert.run('Today Mid', 't2@mail.example', 'Hi', new Date('2026-12-24T09:30:00.000+05:30').toISOString());
+
+  // First app instance
+  const app1 = createApp({ db, clock: now });
+  const s1 = await new Promise((r) => {
+    const srv = app1.listen(0, () => r(srv));
+  });
+  const res1 = await fetch(`http://127.0.0.1:${s1.address().port}/api/stats`).then((r) => r.json());
+  assert.equal(res1.leadsToday, 2);
+
+  // Second app instance sharing the same database
+  const app2 = createApp({ db, clock: now });
+  const s2 = await new Promise((r) => {
+    const srv = app2.listen(0, () => r(srv));
+  });
+  const res2 = await fetch(`http://127.0.0.1:${s2.address().port}/api/stats`).then((r) => r.json());
+  assert.equal(res2.leadsToday, 2);
+
+  await new Promise((r) => s1.close(r));
+  await new Promise((r) => s2.close(r));
+  db.close();
+});
+
+test('GET /api/stats persists across separate SQLite connections to the same file', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lead-desk-test-'));
+  const dbPath = join(dir, 'test.db');
+  const now = () => new Date('2026-12-24T10:00:00+05:30');
+
+  let db1;
+  let db2;
+  let s1;
+  let s2;
+  try {
+    db1 = openDb(dbPath);
+    migrate(db1);
+    const insert = db1.prepare('INSERT INTO leads (name, email, message, created_at) VALUES (?, ?, ?, ?)');
+    insert.run('Yesterday', 'y@mail.example', 'Hi', new Date('2026-12-23T23:59:59.999+05:30').toISOString());
+    insert.run('Today 1', 't1@mail.example', 'Hi', new Date('2026-12-24T00:00:00.000+05:30').toISOString());
+    insert.run('Today 2', 't2@mail.example', 'Hi', new Date('2026-12-24T09:30:00.000+05:30').toISOString());
+
+    db2 = openDb(dbPath);
+    const app1 = createApp({ db: db1, clock: now });
+    const app2 = createApp({ db: db2, clock: now });
+
+    s1 = await new Promise((r) => {
+      const srv = app1.listen(0, () => r(srv));
+    });
+    s2 = await new Promise((r) => {
+      const srv = app2.listen(0, () => r(srv));
+    });
+
+    const res1 = await fetch(`http://127.0.0.1:${s1.address().port}/api/stats`).then((r) => r.json());
+    const res2 = await fetch(`http://127.0.0.1:${s2.address().port}/api/stats`).then((r) => r.json());
+
+    assert.equal(res1.leadsToday, 2);
+    assert.equal(res2.leadsToday, 2);
+  } finally {
+    if (s1) await new Promise((r) => s1.close(r));
+    if (s2) await new Promise((r) => s2.close(r));
+    if (db1) db1.close();
+    if (db2) db2.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
