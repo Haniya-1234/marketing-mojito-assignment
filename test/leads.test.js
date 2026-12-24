@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import { startTestServer, addUser } from './helpers.js';
 import { openDb, migrate } from '../server/db.js';
 import { createApp } from '../server/app.js';
+import { digestWindow, runDigest } from '../server/lib/digest.js';
 
 test('health check responds', async () => {
   const t = await startTestServer();
@@ -250,4 +251,38 @@ test('email failure does not lose the inserted lead', async () => {
 
   await new Promise((r) => server.close(r));
   db.close();
+});
+
+test('digest includes leads across the full IST day without gaps or overlaps', async () => {
+  const day1DigestClock = () => new Date('2026-12-24T09:00:00+05:30'); // covers 2026-12-23 IST
+  const day2DigestClock = () => new Date('2026-12-25T09:00:00+05:30'); // covers 2026-12-24 IST
+
+  const t = await startTestServer({ clock: day1DigestClock });
+  const insert = t.db.prepare('INSERT INTO leads (name, email, message, created_at) VALUES (?, ?, ?, ?)');
+
+  insert.run('At Start', 'start@mail.example', 'Hi', new Date('2026-12-23T00:00:00.000+05:30').toISOString());
+  insert.run('Before Midnight', 'before@mail.example', 'Hi', new Date('2026-12-23T23:59:00.000+05:30').toISOString());
+  insert.run('At End', 'end@mail.example', 'Hi', new Date('2026-12-23T23:59:59.999+05:30').toISOString());
+  insert.run('After Midnight', 'after@mail.example', 'Hi', new Date('2026-12-24T00:01:00.000+05:30').toISOString());
+
+  const d1 = await t.request('/api/internal/digest', { method: 'POST' });
+  assert.equal(d1.status, 200);
+  assert.equal(d1.body.date, '2026-12-23');
+  assert.deepEqual(
+    d1.body.leads.map((l) => l.name),
+    ['At Start', 'Before Midnight', 'At End'],
+  );
+
+  const w1 = digestWindow(day1DigestClock());
+  const w2 = digestWindow(day2DigestClock());
+  assert.equal(w2.start.getTime() - w1.end.getTime(), 1);
+
+  const d2 = await runDigest(t.db, { async send() {} }, day2DigestClock());
+  assert.equal(d2.date, '2026-12-24');
+  assert.deepEqual(
+    d2.leads.map((l) => l.name),
+    ['After Midnight'],
+  );
+
+  await t.close();
 });
