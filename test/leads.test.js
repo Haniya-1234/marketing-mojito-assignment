@@ -67,3 +67,77 @@ test('migration 004 preserves existing note content from body', () => {
   assert.equal(note.body, 'Called customer, awaiting reply');
   db.close();
 });
+
+test('sales manager sees only sales leads and gets 404 for accounts leads', async () => {
+  const t = await startTestServer();
+  addUser(t.db, { id: 1, role: 'admin', team: 'sales' });
+  addUser(t.db, { id: 2, role: 'manager', team: 'sales' });
+
+  const salesRes = await t.request('/api/leads', {
+    method: 'POST',
+    body: { name: 'Sales Lead', email: 's@mail.example', message: 'Hi', team: 'sales' },
+  });
+  const accountsRes = await t.request('/api/leads', {
+    method: 'POST',
+    body: { name: 'Accounts Lead', email: 'a@mail.example', message: 'Hi', team: 'accounts' },
+  });
+
+  const managerList = await t.request('/api/leads', { userId: 2 });
+  assert.equal(managerList.status, 200);
+  assert.equal(managerList.body.length, 1);
+  assert.equal(managerList.body[0].id, salesRes.body.id);
+
+  const managerDetail = await t.request(`/api/leads/${accountsRes.body.id}`, { userId: 2 });
+  assert.equal(managerDetail.status, 404);
+
+  const managerNote = await t.request(`/api/leads/${accountsRes.body.id}/notes`, {
+    method: 'POST',
+    userId: 2,
+    body: { text: 'Should be blocked' },
+  });
+  assert.equal(managerNote.status, 404);
+
+  const adminList = await t.request('/api/leads', { userId: 1 });
+  assert.equal(adminList.status, 200);
+  assert.equal(adminList.body.length, 2);
+
+  await t.close();
+});
+
+test('member access is restricted to own or unassigned leads in their team', async () => {
+  const t = await startTestServer();
+  addUser(t.db, { id: 4, role: 'member', team: 'sales' });
+  addUser(t.db, { id: 5, role: 'member', team: 'sales' });
+
+  const { lastInsertRowid: ownLeadId } = t.db
+    .prepare('INSERT INTO leads (name, email, message, team, owner_id) VALUES (?, ?, ?, ?, ?)')
+    .run('Own Lead', 'own@mail.example', 'Hi', 'sales', 4);
+  const { lastInsertRowid: unassignedLeadId } = t.db
+    .prepare('INSERT INTO leads (name, email, message, team, owner_id) VALUES (?, ?, ?, ?, ?)')
+    .run('Unassigned Lead', 'un@mail.example', 'Hi', 'sales', null);
+  const { lastInsertRowid: otherLeadId } = t.db
+    .prepare('INSERT INTO leads (name, email, message, team, owner_id) VALUES (?, ?, ?, ?, ?)')
+    .run('Other Lead', 'other@mail.example', 'Hi', 'sales', 5);
+
+  const list = await t.request('/api/leads', { userId: 4 });
+  assert.equal(list.status, 200);
+  assert.deepEqual(
+    list.body.map((l) => l.id).sort(),
+    [Number(ownLeadId), Number(unassignedLeadId)].sort(),
+  );
+
+  const ownDetail = await t.request(`/api/leads/${ownLeadId}`, { userId: 4 });
+  assert.equal(ownDetail.status, 200);
+
+  const otherDetail = await t.request(`/api/leads/${otherLeadId}`, { userId: 4 });
+  assert.equal(otherDetail.status, 404);
+
+  const otherNote = await t.request(`/api/leads/${otherLeadId}/notes`, {
+    method: 'POST',
+    userId: 4,
+    body: { text: 'Should be blocked' },
+  });
+  assert.equal(otherNote.status, 404);
+
+  await t.close();
+});
