@@ -286,3 +286,50 @@ test('digest includes leads across the full IST day without gaps or overlaps', a
 
   await t.close();
 });
+
+test('GET /api/leads returns owner_name and notes_count in a constant number of queries', async () => {
+  const t = await startTestServer();
+  addUser(t.db, { id: 1, role: 'admin', team: 'sales' });
+  addUser(t.db, { id: 2, role: 'member', team: 'sales' });
+
+  const insertLead = t.db.prepare(
+    'INSERT INTO leads (name, email, message, team, owner_id) VALUES (?, ?, ?, ?, ?)',
+  );
+  const insertNote = t.db.prepare('INSERT INTO notes (lead_id, author_id, body, content) VALUES (?, ?, ?, ?)');
+
+  const l1 = Number(insertLead.run('Lead 1', 'l1@mail.example', 'Hi', 'sales', 2).lastInsertRowid);
+  const l2 = Number(insertLead.run('Lead 2', 'l2@mail.example', 'Hi', 'sales', null).lastInsertRowid);
+  const l3 = Number(insertLead.run('Lead 3', 'l3@mail.example', 'Hi', 'sales', 2).lastInsertRowid);
+  for (let i = 4; i <= 25; i++) {
+    insertLead.run(`Lead ${i}`, `l${i}@mail.example`, 'Hi', 'sales', 2);
+  }
+
+  // 0 notes on l1, 1 note on l2, 3 notes on l3
+  insertNote.run(l2, 1, 'Note 1', 'Note 1');
+  insertNote.run(l3, 1, 'Note A', 'Note A');
+  insertNote.run(l3, 1, 'Note B', 'Note B');
+  insertNote.run(l3, 1, 'Note C', 'Note C');
+
+  let prepareCalls = 0;
+  const origPrepare = t.db.prepare.bind(t.db);
+  t.db.prepare = (sql) => {
+    prepareCalls += 1;
+    return origPrepare(sql);
+  };
+
+  const res = await t.request('/api/leads', { userId: 1 });
+  assert.equal(res.status, 200);
+  assert.equal(res.body.length, 25);
+  // 1 auth user lookup + 1 leads query = 2 queries regardless of 25 leads
+  assert.equal(prepareCalls, 2);
+
+  const byId = new Map(res.body.map((r) => [r.id, r]));
+  assert.equal(byId.get(l1).owner_name, 'User 2');
+  assert.equal(byId.get(l1).notes_count, 0);
+  assert.equal(byId.get(l2).owner_name, null);
+  assert.equal(byId.get(l2).notes_count, 1);
+  assert.equal(byId.get(l3).owner_name, 'User 2');
+  assert.equal(byId.get(l3).notes_count, 3);
+
+  await t.close();
+});
